@@ -1,6 +1,7 @@
 """End-to-end density hand-off check using pw.x, hp.x and a local AiiDA profile."""
 
 import re
+import sys
 from importlib.metadata import version
 
 import numpy as np
@@ -13,14 +14,21 @@ from aiida_quantumespresso.data.hubbard_structure import HubbardStructureData
 from aiida_hubbard.workflows.hubbard import SelfConsistentHubbardWorkChain
 
 
-def get_builder():
-    """Use the LiCoO2 cell and cutoffs from the upstream integration example."""
-    a, b, c, d = 1.40803, 0.81293, 4.68453, 1.62585
-    structure = orm.StructureData(cell=[[a, -b, c], [0.0, d, c], [-a, -b, c]])
-    for symbol, z in [('Co', 0), ('O', 3.6608), ('O', 10.392), ('Li', 7.0268)]:
-        structure.append_atom(position=(0, 0, z), symbols=symbol)
+def get_builder(magnetic):
+    """Use the upstream LiCoO2 cell or a spin-polarized two-atom MnO smoke test."""
+    if magnetic:
+        # A single Mn site is sufficient to check both spin channels. This is not a ground-state model.
+        h = 2.22
+        structure = orm.StructureData(cell=[[0, h, h], [h, 0, h], [h, h, 0]])
+        structure.append_atom(position=(0, 0, 0), symbols='Mn')
+        structure.append_atom(position=(h, h, h), symbols='O')
+    else:
+        a, b, c, d = 1.40803, 0.81293, 4.68453, 1.62585
+        structure = orm.StructureData(cell=[[a, -b, c], [0.0, d, c], [-a, -b, c]])
+        for symbol, z in [('Co', 0), ('O', 3.6608), ('O', 10.392), ('Li', 7.0268)]:
+            structure.append_atom(position=(0, 0, z), symbols=symbol)
     hubbard = HubbardStructureData.from_structure(structure)
-    hubbard.initialize_onsites_hubbard('Co', '3d', 5.0)
+    hubbard.initialize_onsites_hubbard('Mn' if magnetic else 'Co', '3d', 5.0)
 
     pw = {'kpoints_distance': 100.0, 'pw': {'parameters': {'SYSTEM': {'ecutwfc': 30.0, 'ecutrho': 240.0}}}}
     builder = SelfConsistentHubbardWorkChain.get_builder_from_protocol(
@@ -28,8 +36,9 @@ def get_builder():
         hp_code=orm.load_code('hp@localhost'),
         hubbard_structure=hubbard,
         protocol='fast',
-        electronic_type=ElectronicType.INSULATOR,
-        spin_type=SpinType.NONE,
+        electronic_type=ElectronicType.METAL if magnetic else ElectronicType.INSULATOR,
+        spin_type=SpinType.COLLINEAR if magnetic else SpinType.NONE,
+        initial_magnetic_moments={'Mn': 5.0, 'O': 0.0} if magnetic else None,
         relax_type=RelaxType.POSITIONS,
         overrides={
             'reuse_relax_density': True,
@@ -48,21 +57,24 @@ def stdout(calc):
     return calc.outputs.retrieved.base.repository.get_object_content(calc.get_option('output_filename'))
 
 
-def occupations(output, index):
-    """Return the trace and full printed 5 x 5 ns matrix for the only Co 3d site."""
-    traces = re.findall(r'Tr\[ns\(\s*1\)\]\s*=\s*([0-9.]+)', output)
-    matrices = output.split('occupation matrix ns (before diag.):')[1:]
-    assert traces and matrices, 'No Co occupation matrix in pw.x output'
-    matrix = np.array([line.split() for line in matrices[index].strip().splitlines()[:5]], dtype=float)
-    assert matrix.shape == (5, 5)
-    return float(traces[index]), matrix
+def occupations(output, index, nspin):
+    """Return the trace(s) and printed 5 x 5 ns matrix for each spin channel on site 1."""
+    blocks = re.split(r'Tr\[ns\(\s*1\)\](?: \(up, down, total\))?\s*=', output)[1:]
+    assert blocks, 'No 3d occupations in pw.x output'
+    block = blocks[index]
+    trace = np.array(block.splitlines()[0].split(), dtype=float)
+    matrices = block.split('occupation matrix ns (before diag.):')[1:]
+    matrix = np.array([[line.split() for line in m.strip().splitlines()[:5]] for m in matrices], dtype=float)
+    assert matrix.shape == (nspin, 5, 5), matrix.shape
+    return trace, matrix
 
 
 def check():
     load_profile()
     for package in ['aiida-core', 'aiida-quantumespresso', 'aiida-hubbard']:
         print(package, version(package))
-    _, node = run.get_node(get_builder())
+    magnetic = 'MnO' in sys.argv
+    _, node = run.get_node(get_builder(magnetic))
     print('SelfConsistentHubbardWorkChain exit status:', node.exit_status)
     for child in sorted(node.called_descendants, key=lambda p: p.pk):
         print(child.pk, child.process_label, child.exit_status, child.exit_message or '')
@@ -81,7 +93,7 @@ def check():
     calls = {link.link_label: link.node for link in node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).all()}
     relax = calls['iteration_01_relax']
     smear = calls['iteration_01_scf_smearing']
-    first = min(smear.called, key=lambda child: child.pk)
+    first = min((child for child in smear.called if child.process_label == 'PwCalculation'), key=lambda child: child.pk)
     parent = relax.outputs.remote_folder
     assert not relax.inputs.clean_workdir.value
     assert first.inputs.parent_folder.uuid == parent.uuid
@@ -94,9 +106,12 @@ def check():
     scf_text = stdout(first)
     assert 'The initial density is read from file' in scf_text
     assert 'Cannot read rho' not in scf_text
-    final_trace, final_matrix = occupations(stdout(parent.creator), -1)
-    start_trace, start_matrix = occupations(scf_text, 0)
-    print(f'Co 3d Tr[ns]: relax final={final_trace:.5f}, SCF initial={start_trace:.5f}')
+    nspin = parameters['SYSTEM'].get('nspin', 1)
+    assert nspin == (2 if magnetic else 1)
+    final_trace, final_matrix = occupations(stdout(parent.creator), -1, nspin)
+    start_trace, start_matrix = occupations(scf_text, 0, nspin)
+    print('3d Tr[ns]: relax final =', final_trace, 'SCF initial =', start_trace)
+    print('Initial 3d matrices:', start_matrix)
     print('Largest absolute difference in printed 3d matrix:', np.max(abs(final_matrix - start_matrix)))
     np.testing.assert_allclose(start_trace, final_trace, atol=1e-5, rtol=0)
     np.testing.assert_allclose(start_matrix, final_matrix, atol=1e-3, rtol=0)
