@@ -1,0 +1,110 @@
+"""End-to-end density hand-off check using pw.x, hp.x and a local AiiDA profile."""
+
+import re
+from importlib.metadata import version
+
+import numpy as np
+from aiida import load_profile, orm
+from aiida.common import LinkType
+from aiida.engine import run
+from aiida_quantumespresso.common.types import ElectronicType, RelaxType, SpinType
+from aiida_quantumespresso.data.hubbard_structure import HubbardStructureData
+
+from aiida_hubbard.workflows.hubbard import SelfConsistentHubbardWorkChain
+
+
+def get_builder():
+    """Use the LiCoO2 cell and cutoffs from the upstream integration example."""
+    a, b, c, d = 1.40803, 0.81293, 4.68453, 1.62585
+    structure = orm.StructureData(cell=[[a, -b, c], [0.0, d, c], [-a, -b, c]])
+    for symbol, z in [('Co', 0), ('O', 3.6608), ('O', 10.392), ('Li', 7.0268)]:
+        structure.append_atom(position=(0, 0, z), symbols=symbol)
+    hubbard = HubbardStructureData.from_structure(structure)
+    hubbard.initialize_onsites_hubbard('Co', '3d', 5.0)
+
+    pw = {'kpoints_distance': 100.0, 'pw': {'parameters': {'SYSTEM': {'ecutwfc': 30.0, 'ecutrho': 240.0}}}}
+    builder = SelfConsistentHubbardWorkChain.get_builder_from_protocol(
+        pw_code=orm.load_code('pw@localhost'),
+        hp_code=orm.load_code('hp@localhost'),
+        hubbard_structure=hubbard,
+        protocol='fast',
+        electronic_type=ElectronicType.INSULATOR,
+        spin_type=SpinType.NONE,
+        relax_type=RelaxType.POSITIONS,
+        overrides={
+            'reuse_relax_density': True,
+            'clean_workdir': True,
+            'meta_convergence': False,
+            'relax': {'base_relax': pw},
+            'scf': pw,
+            'hubbard': {'qpoints_distance': 100.0, 'parallelize_atoms': False, 'parallelize_qpoints': False},
+        },
+    )
+    builder.relax.pop('base_init_relax', None)
+    return builder
+
+
+def stdout(calc):
+    return calc.outputs.retrieved.base.repository.get_object_content(calc.get_option('output_filename'))
+
+
+def occupations(output, index):
+    """Return the trace and full printed 5 x 5 ns matrix for the only Co 3d site."""
+    traces = re.findall(r'Tr\[ns\(\s*1\)\]\s*=\s*([0-9.]+)', output)
+    matrices = output.split('occupation matrix ns (before diag.):')[1:]
+    assert traces and matrices, 'No Co occupation matrix in pw.x output'
+    matrix = np.array([line.split() for line in matrices[index].strip().splitlines()[:5]], dtype=float)
+    assert matrix.shape == (5, 5)
+    return float(traces[index]), matrix
+
+
+def check():
+    load_profile()
+    for package in ['aiida-core', 'aiida-quantumespresso', 'aiida-hubbard']:
+        print(package, version(package))
+    _, node = run.get_node(get_builder())
+    print('SelfConsistentHubbardWorkChain exit status:', node.exit_status)
+    for child in sorted(node.called_descendants, key=lambda p: p.pk):
+        print(child.pk, child.process_label, child.exit_status, child.exit_message or '')
+        if child.process_label == 'PwCalculation' and child.is_finished_ok:
+            lines = stdout(child).splitlines()
+            print(
+                [
+                    line.strip()
+                    for line in lines
+                    if 'Program PWSCF' in line or 'initial density' in line or 'Cannot read rho' in line
+                ]
+            )
+        elif child.is_failed and isinstance(child, orm.CalcJobNode) and 'retrieved' in child.outputs:
+            print(stdout(child)[-1200:])
+    assert node.is_finished_ok, node.exit_message
+    calls = {link.link_label: link.node for link in node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).all()}
+    relax = calls['iteration_01_relax']
+    smear = calls['iteration_01_scf_smearing']
+    first = min(smear.called, key=lambda child: child.pk)
+    parent = relax.outputs.remote_folder
+    assert not relax.inputs.clean_workdir.value
+    assert first.inputs.parent_folder.uuid == parent.uuid
+    assert first.inputs.structure.uuid == relax.outputs.output_structure.uuid
+    parameters = first.inputs.parameters.get_dict()
+    assert parameters['CONTROL']['calculation'] == 'scf'
+    assert parameters['CONTROL']['restart_mode'] == 'from_scratch'
+    assert parameters['ELECTRONS']['startingpot'] == 'file'
+    assert 'startingwfc' not in parameters['ELECTRONS']
+    scf_text = stdout(first)
+    assert 'The initial density is read from file' in scf_text
+    assert 'Cannot read rho' not in scf_text
+    final_trace, final_matrix = occupations(stdout(parent.creator), -1)
+    start_trace, start_matrix = occupations(scf_text, 0)
+    print(f'Co 3d Tr[ns]: relax final={final_trace:.5f}, SCF initial={start_trace:.5f}')
+    print('Largest absolute difference in printed 3d matrix:', np.max(abs(final_matrix - start_matrix)))
+    np.testing.assert_allclose(start_trace, final_trace, atol=1e-5, rtol=0)
+    np.testing.assert_allclose(start_matrix, final_matrix, atol=1e-3, rtol=0)
+    assert parent.is_cleaned, 'The relaxed density should be cleaned at the end of the iteration'
+    print('Relax folder cleaned:', parent.is_cleaned)
+    print('One-iteration U (eV):', node.outputs.hubbard_structure.hubbard.parameters[0].value)
+    print('Relaxation density and Hubbard occupations verified.')
+
+
+if __name__ == '__main__':
+    check()
