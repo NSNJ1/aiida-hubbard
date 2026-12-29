@@ -76,6 +76,44 @@ def occupations(output, index, nspin):
     return trace, matrix
 
 
+def compare_with_atomic_start(smear, first, relax_matrix, nspin):
+    """Repeat the first SCF at the identical geometry with the atomic initial guess."""
+    builder = smear.get_builder_restart()
+    builder.pw.pop('parent_folder')
+    parameters = builder.pw.parameters.get_dict()
+    parameters['ELECTRONS']['startingpot'] = 'atomic'
+    builder.pw.parameters = orm.Dict(parameters)
+    builder.clean_workdir = orm.Bool(True)
+    _, control = run.get_node(builder)
+    assert control.is_finished_ok, control.exit_message
+    atomic = min((c for c in control.called if c.process_label == 'PwCalculation'), key=lambda c: c.pk)
+    assert atomic.is_finished_ok and first.is_finished_ok
+    assert 'parent_folder' not in atomic.inputs
+    assert atomic.inputs.structure.uuid == first.inputs.structure.uuid
+    assert atomic.inputs.code.uuid == first.inputs.code.uuid
+    assert atomic.inputs.kpoints.get_kpoints_mesh() == first.inputs.kpoints.get_kpoints_mesh()
+    assert {k: v.uuid for k, v in atomic.inputs.pseudos.items()} == {k: v.uuid for k, v in first.inputs.pseudos.items()}
+    atomic_inputs = atomic.inputs.parameters.get_dict()
+    file_inputs = first.inputs.parameters.get_dict()
+    assert atomic_inputs['ELECTRONS'].pop('startingpot') == 'atomic'
+    assert file_inputs['ELECTRONS'].pop('startingpot') == 'file'
+    assert atomic_inputs == file_inputs
+    assert 'The initial density is read from file' not in stdout(atomic)
+    print('Same structure, k mesh, pseudopotentials, code and remaining input parameters: verified')
+    for label, calculation in [('atomic', atomic), ('file', first)]:
+        output = stdout(calculation)
+        initial_trace, initial_matrix = occupations(output, 0, nspin)
+        final_trace, final_matrix = occupations(output, -1, nspin)
+        result = calculation.outputs.output_parameters.get_dict()
+        print(label, 'initial Tr[ns] =', initial_trace, 'final Tr[ns] =', final_trace)
+        print(label, 'maximum initial matrix change from relaxation =', np.max(abs(initial_matrix - relax_matrix)))
+        print(label, 'final SCF energy =', result['energy'], result.get('energy_units', 'eV'))
+        print(label, 'SCF iterations =', result.get('number_of_scf_iterations'))
+    _, end_atomic = occupations(stdout(atomic), -1, nspin)
+    _, end_file = occupations(stdout(first), -1, nspin)
+    print('Maximum difference between final printed matrices:', np.max(abs(end_atomic - end_file)))
+
+
 def check():
     load_profile()
     for package in ['aiida-core', 'aiida-quantumespresso', 'aiida-hubbard']:
@@ -134,6 +172,7 @@ def check():
     print('Relax folder cleaned:', parent.is_cleaned)
     print('One-iteration U (eV):', node.outputs.hubbard_structure.hubbard.parameters[0].value)
     print('Relaxation density and Hubbard occupations verified.')
+    compare_with_atomic_start(smear, first, final_matrix, nspin)
 
 
 if __name__ == '__main__':
