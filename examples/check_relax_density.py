@@ -31,6 +31,9 @@ def get_builder(magnetic):
     hubbard.initialize_onsites_hubbard('Mn' if magnetic else 'Co', '3d', 5.0)
 
     pw = {'kpoints_distance': 100.0, 'pw': {'parameters': {'SYSTEM': {'ecutwfc': 30.0, 'ecutrho': 240.0}}}}
+    if magnetic:
+        # Sample the MnO response beyond Gamma and use the pseudopotential family's cutoffs.
+        pw = {'kpoints_distance': 1.3}
     builder = SelfConsistentHubbardWorkChain.get_builder_from_protocol(
         pw_code=orm.load_code('pw@localhost'),
         hp_code=orm.load_code('hp@localhost'),
@@ -44,9 +47,13 @@ def get_builder(magnetic):
             'reuse_relax_density': True,
             'clean_workdir': True,
             'meta_convergence': False,
-            'relax': {'base_relax': pw},
+            'relax': {'base_relax': {'kpoints_distance': 100.0} if magnetic else pw},
             'scf': pw,
-            'hubbard': {'qpoints_distance': 100.0, 'parallelize_atoms': False, 'parallelize_qpoints': False},
+            'hubbard': {
+                'qpoints_distance': pw['kpoints_distance'],
+                'parallelize_atoms': False,
+                'parallelize_qpoints': False,
+            },
         },
     )
     builder.relax.pop('base_init_relax', None)
@@ -89,12 +96,19 @@ def check():
             )
         elif child.is_failed and isinstance(child, orm.CalcJobNode) and 'retrieved' in child.outputs:
             print(stdout(child)[-1200:])
-    assert node.is_finished_ok, node.exit_message
+        if child.process_label == 'HpCalculation':
+            print('q-mesh:', child.inputs.qpoints.get_kpoints_mesh()[0])
+            files = child.outputs.retrieved.base.repository
+            for filename in files.list_object_names():
+                if 'Hubbard_parameters' in filename:
+                    print(files.get_object_content(filename)[:850])
     calls = {link.link_label: link.node for link in node.base.links.get_outgoing(link_type=LinkType.CALL_WORK).all()}
     relax = calls['iteration_01_relax']
     smear = calls['iteration_01_scf_smearing']
     first = min((child for child in smear.called if child.process_label == 'PwCalculation'), key=lambda child: child.pk)
     parent = relax.outputs.remote_folder
+    print('Relaxation k-mesh:', parent.creator.inputs.kpoints.get_kpoints_mesh()[0])
+    print('SCF k-mesh:', first.inputs.kpoints.get_kpoints_mesh()[0])
     assert not relax.inputs.clean_workdir.value
     assert first.inputs.parent_folder.uuid == parent.uuid
     assert first.inputs.structure.uuid == relax.outputs.output_structure.uuid
@@ -115,6 +129,7 @@ def check():
     print('Largest absolute difference in printed 3d matrix:', np.max(abs(final_matrix - start_matrix)))
     np.testing.assert_allclose(start_trace, final_trace, atol=1e-5, rtol=0)
     np.testing.assert_allclose(start_matrix, final_matrix, atol=1e-3, rtol=0)
+    assert node.is_finished_ok, node.exit_message
     assert parent.is_cleaned, 'The relaxed density should be cleaned at the end of the iteration'
     print('Relax folder cleaned:', parent.is_cleaned)
     print('One-iteration U (eV):', node.outputs.hubbard_structure.hubbard.parameters[0].value)
